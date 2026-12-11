@@ -1,0 +1,9 @@
+{
+  "language": "JavaScript / Node.js",
+  "independent_runner": "node_test",
+  "regression": {
+    "runner": "node_test",
+    "files": ["tests/index-regression.test.mjs"],
+    "timeout_seconds": 120
+  }
+}
