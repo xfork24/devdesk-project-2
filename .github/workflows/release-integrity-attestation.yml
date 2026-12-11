@@ -1,0 +1,65 @@
+name: Release integrity attestation fixture
+
+on:
+  push:
+    tags: [devdesk-release-integrity-acceptance-*]
+
+permissions:
+  contents: read
+
+jobs:
+  attest-fixture:
+    if: github.repository == 'xfork24/devdesk-project-2'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Build the tagged fixture archive and record its digest
+        run: |
+          mkdir evidence
+          tar --sort=name --mtime=@0 --owner=0 --group=0 -cf - index.html | gzip -n > evidence/fixture.tar.gz
+          python3 - <<'PY'
+          from hashlib import sha256
+          import json
+          import os
+          from pathlib import Path
+
+          archive = Path('evidence/fixture.tar.gz')
+          record = {
+              'repository': os.environ['GITHUB_REPOSITORY'],
+              'source': os.environ['GITHUB_SHA'],
+              'tag': os.environ['GITHUB_REF_NAME'],
+              'workflow': os.environ['GITHUB_WORKFLOW_REF'],
+              'run_id': int(os.environ['GITHUB_RUN_ID']),
+              'artifacts': {archive.name: sha256(archive.read_bytes()).hexdigest()},
+          }
+          Path('evidence/release-record.json').write_text(json.dumps(record, indent=2) + '\n')
+          PY
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        id: provenance
+        with:
+          subject-path: |
+            evidence/fixture.tar.gz
+            evidence/release-record.json
+      - name: Verify the archive and record against the tag and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          for asset in evidence/fixture.tar.gz evidence/release-record.json; do
+            gh attestation verify "$asset" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-integrity-attestation.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
+          done
+          cp "$BUNDLE" evidence/build-provenance.sigstore.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-integrity-attestation-evidence
+          path: evidence/
+          if-no-files-found: error
