@@ -1,0 +1,57 @@
+name: Release integrity acceptance fixture
+
+on:
+  pull_request:
+    branches: [codex/release-integrity-acceptance]
+
+permissions:
+  contents: read
+
+jobs:
+  rust-matrix:
+    name: Fixture runner (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Evaluate the controlled result on the Ubuntu runner
+        if: runner.os == 'Linux'
+        run: test "$(cat .github/release-integrity/matrix-expectation.txt)" = pass
+      - name: Validate the second matrix runner
+        if: runner.os == 'macOS'
+        run: test -s index.html
+
+  rust-required:
+    name: Required Rust matrix
+    needs: rust-matrix
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULT: ${{ needs.rust-matrix.result }}
+        run: test "$RESULT" = success
+
+  web-required:
+    name: Required Web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Validate the fixture page
+        run: git diff --check HEAD^ HEAD && test -s index.html
+
+  audit-required:
+    name: Required dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Verify that the fixture adds no package dependencies
+        run: test ! -e package.json && test ! -e Cargo.toml && test ! -e requirements.txt
