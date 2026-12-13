@@ -37,12 +37,113 @@
       margin: 0;
       font-size: clamp(2rem, 6vw, 3.5rem);
       font-weight: 700;
+      white-space: pre-wrap;
+    }
+
+    form {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 8px;
+      margin: 24px auto 0;
+      max-width: 320px;
+      text-align: left;
+    }
+
+    label {
+      font-weight: 600;
+    }
+
+    input,
+    button {
+      font: inherit;
+      padding: 8px 12px;
+      border: 1px solid #64748b;
+      border-radius: 8px;
+    }
+
+    input {
+      width: 100%;
+      min-width: 0;
+      color: inherit;
+    }
+
+    button {
+      justify-self: start;
+      border-color: #1e293b;
+      background: #1e293b;
+      color: #fff;
+      cursor: pointer;
+    }
+
+    input:focus-visible,
+    button:focus-visible {
+      outline: 2px solid #1d4ed8;
+      outline-offset: 2px;
+    }
+
+    input[aria-invalid="true"] {
+      border-color: #b91c1c;
+    }
+
+    #name-error {
+      margin: 0;
+      color: #b91c1c;
     }
   </style>
 </head>
 <body>
   <main>
     <h1>欢迎！</h1>
+    <form id="greeting-form">
+      <label for="visitor-name">姓名</label>
+      <input id="visitor-name" type="text" aria-describedby="name-error">
+      <p id="name-error" role="alert"></p>
+      <button type="submit">提交</button>
+    </form>
   </main>
+  <script type="module">
+    const heading = document.querySelector('h1');
+    const form = document.getElementById('greeting-form');
+    const input = document.getElementById('visitor-name');
+    const feedback = document.getElementById('name-error');
+    const nameErrors = {
+      blank: '请输入姓名，不能只包含空白。',
+      tooLong: '姓名不能超过 40 个字符。',
+    };
+
+    function validateName(raw) {
+      if (raw.trim().length === 0) {
+        return { ok: false, reason: 'blank' };
+      }
+      if (Array.from(raw).length > 40) {
+        return { ok: false, reason: 'tooLong' };
+      }
+      return { ok: true, name: raw };
+    }
+
+    function updateGreeting(raw) {
+      const result = validateName(raw);
+      if (!result.ok) {
+        feedback.textContent = nameErrors[result.reason];
+        input.setAttribute('aria-invalid', 'true');
+        return false;
+      }
+
+      heading.textContent = `欢迎，${result.name}！`;
+      feedback.textContent = '';
+      input.removeAttribute('aria-invalid');
+      return true;
+    }
+
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      updateGreeting(input.value);
+    });
+
+    const urlName = new URLSearchParams(window.location.search).get('name');
+    if (urlName !== null && updateGreeting(urlName)) {
+      input.value = urlName;
+    }
+  </script>
 </body>
 </html>
