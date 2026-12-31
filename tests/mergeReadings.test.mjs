@@ -311,6 +311,77 @@ test("AC-11 上海午夜前的负小数毫秒归前一日", () => {
   assert.deepEqual(mergeReadings([beforeMidnight, midnight]), [beforeMidnight, midnight]);
 });
 
+test("AC-3 ISO 亚毫秒与带偏移、上海当地和数字时间戳统一排序", () => {
+  const later = reading("1970-01-01T00:00:00.000750Z", { 压力: 1.5 });
+  for (const timestamp of [
+    "1970-01-01T00:00:00.000250Z",
+    "1970-01-01T08:00:00.000250+0800",
+    "1970-01-01T08:00:00.000250",
+    0.25,
+  ]) {
+    assert.deepEqual(mergeReadings([later, reading(timestamp, { 压力: 1.2 })]), [later], String(timestamp));
+  }
+});
+
+test("AC-3 ISO 小数位逐位比较，等价数字和 ISO 时间戳取输入末条", () => {
+  const later = reading("1970-01-01T00:00:00.0007500000000000000001Z", { 压力: 1.5 });
+  const equivalent = reading("1970-01-01T00:00:00.0007500Z", { 压力: 1.2 });
+  const numeric = reading(0.75, { 压力: 1.3 });
+  assert.deepEqual(mergeReadings([later, equivalent, numeric]), [later]);
+  assert.deepEqual(mergeReadings([equivalent, numeric]), [numeric]);
+  assert.deepEqual(mergeReadings([numeric, equivalent]), [equivalent]);
+
+  const farNumeric = reading(2000000000000000.25, { 压力: 2 });
+  const farEarlier = reading("+065347-06-24T03:33:20.00023Z", { 压力: 1 });
+  const farEquivalent = reading("+065347-06-24T03:33:20.00025Z", { 压力: 3 });
+  assert.deepEqual(mergeReadings([farNumeric, farEarlier]), [farNumeric]);
+  assert.deepEqual(mergeReadings([farNumeric, farEquivalent]), [farEquivalent]);
+  assert.deepEqual(mergeReadings([farEquivalent, farNumeric]), [farNumeric]);
+});
+
+test("AC-3 纪元前 ISO 小数毫秒与数字时间戳统一排序", () => {
+  const later = reading("1969-12-31T23:59:59.999750Z", { 压力: 1.5 });
+  const earlier = reading(-0.75, { 压力: 1.2 });
+  assert.deepEqual(mergeReadings([later, earlier]), [later]);
+  const equivalent = reading(-0.25, { 压力: 1.3 });
+  assert.deepEqual(mergeReadings([equivalent, later]), [later]);
+  const justBeforeEpoch = reading(-Number.MIN_VALUE, { 压力: 1 });
+  const epoch = reading(new Date(0), { 压力: 2 });
+  assert.deepEqual(mergeReadings([epoch, justBeforeEpoch]), [epoch]);
+});
+
+test("AC-11 ISO 亚毫秒上海午夜前后分组，午夜后按原精度排序", () => {
+  const before = reading("1969-12-31T23:59:59.999999999999999999+08:00", { 压力: 1 });
+  const after = reading("1970-01-01T00:00:00.000000000000000001", { 压力: 2 });
+  const midnight = reading("1969-12-31T16:00:00Z", { 压力: 3 });
+  assert.deepEqual(mergeReadings([before, after, midnight]), [before, after]);
+});
+
+test("AC-3/AC-12 Date 端点内的 ISO 亚毫秒保留排序精度", () => {
+  const upper = reading(8640000000000000, { 压力: 1 });
+  const justUnder = reading("+275760-09-13T07:59:59.9999+08:00", { 压力: 2 });
+  assert.deepEqual(mergeReadings([upper, justUnder]), [upper]);
+  assert.deepEqual(mergeReadings([justUnder, reading(8640000000000000 - 1)]), [justUnder]);
+
+  const lower = reading(-8640000000000000, { 压力: 1 });
+  const justOver = reading("-271821-04-20T00:00:00.0001Z", { 压力: 2 });
+  assert.deepEqual(mergeReadings([justOver, lower]), [justOver]);
+});
+
+test("AC-11/AC-12 超出 Date 端点的 ISO 亚毫秒独立按原引用透传", () => {
+  const upper = reading(8640000000000000, { 压力: 1 });
+  const lower = reading(-8640000000000000, { 压力: 2 });
+  const invalid = [
+    "+275760-09-13T00:00:00.0001Z",
+    "+275760-09-13T08:00:00.0001+08:00",
+    "+275760-09-13T08:00:00.000000000000000001",
+    "-271821-04-19T23:59:59.9999Z",
+  ].map((timestamp) => reading(timestamp, { 压力: 3 }));
+  const out = mergeReadings([upper, ...invalid, lower]);
+  assert.deepEqual(out, [upper, ...invalid, lower]);
+  invalid.forEach((record, index) => assert.equal(out[index + 1], record));
+});
+
 test("AC-7 各读数字段独立跳过空值并保留零", () => {
   const first = reading("2024-01-01T09:00", { 压力: 0, 温度: null, 运行小时: "" });
   const second = reading("2024-01-01T10:00", { 压力: null, 温度: 0, 运行小时: " " });

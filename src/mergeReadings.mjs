@@ -60,6 +60,17 @@ function shanghaiInstant(wallTime, dateOnly) {
   if (local >= wallTime && local < wallTime + day) return first;
 }
 
+function resolveIsoMilliseconds(wallTime, offset, dateOnly) {
+  if (!offset) return shanghaiInstant(wallTime, dateOnly);
+  if (offset.toUpperCase() === "Z") return wallTime;
+  const digits = offset.slice(1).replace(":", "");
+  const offsetHours = Number(digits.slice(0, 2));
+  const offsetMinutes = Number(digits.slice(2));
+  if (offsetHours > 23 || offsetMinutes > 59) return;
+  const offsetMilliseconds = (offsetHours * 60 + offsetMinutes) * minute;
+  return wallTime + (offset[0] === "-" ? offsetMilliseconds : -offsetMilliseconds);
+}
+
 function parseIsoTimestamp(value) {
   const parts = isoTimestamp.exec(value.trim())?.groups;
   if (!parts || parts.year === "-000000") return;
@@ -70,7 +81,7 @@ function parseIsoTimestamp(value) {
   const minutes = Number(parts.minute ?? 0);
   const seconds = Number(parts.second ?? 0);
   const fraction = parts.fraction ?? "";
-  const milliseconds = Number(fraction.slice(0, 3).padEnd(3, "0"));
+  const wholeMilliseconds = Number(fraction.slice(0, 3).padEnd(3, "0"));
   if (month < 1 || month > 12 || date < 1 || hour > 24 || minutes > 59 || seconds > 59) return;
   // 合法 24:00 在下方累加为次日零点，小数部分必须逐位为零。
   if (hour === 24 && (minutes !== 0 || seconds !== 0 || /[1-9]/.test(fraction))) return;
@@ -80,36 +91,56 @@ function parseIsoTimestamp(value) {
   const calendarDate = new Date(Date.UTC(year - cycles * 400, month - 1, date));
   if (calendarDate.getUTCMonth() !== month - 1) return;
   const wallTime = calendarDate.getTime() + cycles * 146097 * day
-    + (hour * 60 + minutes) * minute + seconds * 1000 + milliseconds;
+    + (hour * 60 + minutes) * minute + seconds * 1000 + wholeMilliseconds;
 
-  const { offset } = parts;
-  if (!offset) return shanghaiInstant(wallTime, parts.hour === undefined);
-  if (offset.toUpperCase() === "Z") return wallTime;
-  const digits = offset.slice(1).replace(":", "");
-  const offsetHours = Number(digits.slice(0, 2));
-  const offsetMinutes = Number(digits.slice(2));
-  if (offsetHours > 23 || offsetMinutes > 59) return;
-  const offsetMilliseconds = (offsetHours * 60 + offsetMinutes) * minute;
-  return wallTime + (offset[0] === "-" ? offsetMilliseconds : -offsetMilliseconds);
+  return {
+    milliseconds: resolveIsoMilliseconds(wallTime, parts.offset, parts.hour === undefined),
+    // 保留小数位，避免在 Date 端点附近加到整毫秒时丢失精度。
+    fraction: /^(.*[1-9])0*$/.exec(fraction.slice(3))?.[1] ?? "",
+  };
 }
 
-function normalizeTimestamp(value) {
-  let instant;
-  if (typeof value === "string") {
-    instant = parseIsoTimestamp(value);
-  } else if (typeof value === "number") {
-    instant = value;
-  } else if (value !== null && typeof value === "object") {
+function parseNumericTimestamp(value) {
+  let number = value;
+  if (value !== null && typeof value === "object") {
     try {
-      instant = Date.prototype.getTime.call(value);
+      number = Date.prototype.getTime.call(value);
     } catch {
       return;
     }
   }
-  if (!Number.isFinite(instant) || Math.abs(instant) > maxInstant) return;
-  // 日期取瞬间所在的整数毫秒，避免负小数被截断到下一日。
-  const { era, year, month, day } = shanghaiParts(Math.floor(instant));
+  if (!Number.isFinite(number) || Math.abs(number) > maxInstant) return;
+
+  const milliseconds = Math.floor(number);
+  if (number === milliseconds) return { milliseconds, fraction: "" };
+
+  // 先取得精确的二进制小数，再把分母 2^位数转为 10^位数。
+  const bits = (Math.abs(number) % 1).toString(2).slice(2);
+  const places = BigInt(bits.length);
+  let numerator = BigInt(`0b${bits}`);
+  if (number < 0) {
+    // 负小数从向下取整的毫秒起算，补数也必须保持精确。
+    numerator = (1n << places) - numerator;
+  }
+  const fraction = (numerator * 5n ** places).toString().padStart(bits.length, "0");
+  return { milliseconds, fraction };
+}
+
+function normalizeTimestamp(value) {
+  const instant = typeof value === "string" ? parseIsoTimestamp(value) : parseNumericTimestamp(value);
+  if (!instant) return;
+  const { milliseconds, fraction } = instant;
+  if (!Number.isFinite(milliseconds) || Math.abs(milliseconds) > maxInstant) return;
+  if (milliseconds === maxInstant && fraction !== "") return;
+  const { era, year, month, day } = shanghaiParts(milliseconds);
   return { instant, dateKey: [era, year, month, day].join("/") };
+}
+
+function compareInstants(first, second) {
+  if (first.milliseconds !== second.milliseconds) return first.milliseconds - second.milliseconds;
+  // 小数位不含末尾的零，可直接按字符串顺序比较。
+  if (first.fraction === second.fraction) return 0;
+  return first.fraction < second.fraction ? -1 : 1;
 }
 
 function getOrCreateMap(map, key) {
@@ -140,13 +171,13 @@ function maxReading(entries, field) {
 
 function mergeGroup({ plant, device, entries }) {
   let latest = entries[0];
-  let pressureInstant = -Infinity;
+  let pressureInstant;
   let pressure = "";
   const otherFields = new Set();
   for (const entry of entries) {
-    if (entry.instant >= latest.instant) latest = entry;
+    if (compareInstants(entry.instant, latest.instant) >= 0) latest = entry;
     const value = ownField(entry.record, "压力");
-    if (!isBlank(value) && entry.instant >= pressureInstant) {
+    if (!isBlank(value) && (!pressureInstant || compareInstants(entry.instant, pressureInstant) >= 0)) {
       pressureInstant = entry.instant;
       pressure = value;
     }
