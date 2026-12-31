@@ -1,101 +1,204 @@
-// 点检读数合并：同一设备同一天的多条读数合并为一条。
-// 纯函数：不修改输入、无副作用、无模块级状态。
-const FIELDS = ["厂区", "设备编号", "时间戳", "压力", "温度", "运行小时"];
+const fields = ["厂区", "设备编号", "时间戳", "压力", "温度", "运行小时"];
+const maxInstant = 8_640_000_000_000_000;
+const minute = 60_000;
+const day = 24 * 60 * minute;
+const offsetProbeDistance = 2 * day;
+const shanghai = new Intl.DateTimeFormat("en", {
+  timeZone: "Asia/Shanghai",
+  calendar: "gregory",
+  numberingSystem: "latn",
+  era: "short",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  timeZoneName: "longOffset",
+});
+const isoTimestamp = /^(?<year>\d{4}|[+-]\d{6})-(?<month>\d{2})-(?<date>\d{2})(?:T(?<hour>\d{2}):(?<minute>\d{2})(?::(?<second>\d{2})(?:\.(?<fraction>\d+))?)?(?<offset>Z|[+-]\d{2}:?\d{2})?)?$/i;
 
-function isBlank(v) {
-  return v === null || v === undefined || (typeof v === "string" && v.trim() === "");
+function isBlank(value) {
+  return value == null || (typeof value === "string" && value.trim() === "");
 }
 
-function toNumberOrNull(v) {
-  if (isBlank(v)) return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
+function ownField(record, field) {
+  if (Object.prototype.propertyIsEnumerable.call(record, field)) return record[field];
 }
 
-// Asia/Shanghai 日历日 YYYY-MM-DD：上海自 1991 年起无夏令时，固定 +08:00 偏移精确等价。
-function dayOf(ts) {
-  let d;
-  // 无时区标记的字符串视为上海当地时间，解析时补 +08:00；
-  // 其余（带 Z/±hh:mm 偏移、Date、毫秒数）按绝对时刻 +8h 取 UTC 日历日。
-  if (typeof ts === "string" && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(ts.trim())) {
-    d = new Date(ts.trim() + "+08:00");
-  } else {
-    d = new Date(ts);
+function shanghaiParts(instant) {
+  return Object.fromEntries(shanghai.formatToParts(instant).map(({ type, value }) => [type, value]));
+}
+
+function shanghaiOffset(instant) {
+  const { timeZoneName } = shanghaiParts(instant);
+  if (timeZoneName === "GMT") return 0;
+  // longOffset 在历史时区含秒数时一并返回，例如 GMT+08:05:43。
+  const [hours, minutes, seconds = 0] = timeZoneName.slice(4).split(":").map(Number);
+  const milliseconds = (hours * 60 + minutes) * minute + seconds * 1000;
+  return timeZoneName[3] === "-" ? -milliseconds : milliseconds;
+}
+
+function shanghaiInstant(wallTime, dateOnly) {
+  const probes = [wallTime - offsetProbeDistance, wallTime, wallTime + offsetProbeDistance];
+  const offsets = new Set(probes.map((probe) => (
+    shanghaiOffset(Math.max(-maxInstant, Math.min(maxInstant, probe)))
+  )));
+  const candidates = [...offsets]
+    .map((offset) => wallTime - offset)
+    .filter((instant) => Math.abs(instant) <= maxInstant)
+    .sort((a, b) => a - b);
+  const exact = candidates.find((instant) => instant + shanghaiOffset(instant) === wallTime);
+  if (exact !== undefined || !dateOnly || candidates.length < 2) return exact;
+
+  // 午夜被跳过时，两种偏移推得的候选夹住切换点。纯日期取当日第一个瞬间。
+  let first = candidates[0];
+  let last = candidates.at(-1);
+  while (first < last) {
+    const middle = first + Math.floor((last - first) / 2);
+    if (middle + shanghaiOffset(middle) < wallTime) first = middle + 1;
+    else last = middle;
   }
-  if (Number.isNaN(d.getTime())) return null;
-  return new Date(d.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  const local = first + shanghaiOffset(first);
+  if (local >= wallTime && local < wallTime + day) return first;
+}
+
+function parseIsoTimestamp(value) {
+  const parts = isoTimestamp.exec(value.trim())?.groups;
+  if (!parts || parts.year === "-000000") return;
+  const year = Number(parts.year);
+  const month = Number(parts.month);
+  const date = Number(parts.date);
+  const hour = Number(parts.hour ?? 0);
+  const minutes = Number(parts.minute ?? 0);
+  const seconds = Number(parts.second ?? 0);
+  const milliseconds = Number((parts.fraction ?? "").slice(0, 3).padEnd(3, "0"));
+  if (month < 1 || month > 12 || date < 1 || hour > 23 || minutes > 59 || seconds > 59) return;
+
+  // 公历每 400 年重复。先在常规年份校验日期，再加回周期，以免墙上时间在 Date 端点溢出。
+  const cycles = Math.floor((year - 2000) / 400);
+  const calendarDate = new Date(Date.UTC(year - cycles * 400, month - 1, date));
+  if (calendarDate.getUTCMonth() !== month - 1) return;
+  const wallTime = calendarDate.getTime() + cycles * 146097 * day
+    + (hour * 60 + minutes) * minute + seconds * 1000 + milliseconds;
+
+  const { offset } = parts;
+  if (!offset) return shanghaiInstant(wallTime, parts.hour === undefined);
+  if (offset.toUpperCase() === "Z") return wallTime;
+  const digits = offset.slice(1).replace(":", "");
+  const offsetHours = Number(digits.slice(0, 2));
+  const offsetMinutes = Number(digits.slice(2));
+  if (offsetHours > 23 || offsetMinutes > 59) return;
+  const offsetMilliseconds = (offsetHours * 60 + offsetMinutes) * minute;
+  return wallTime + (offset[0] === "-" ? offsetMilliseconds : -offsetMilliseconds);
+}
+
+function normalizeTimestamp(value) {
+  let instant;
+  if (typeof value === "string") {
+    instant = parseIsoTimestamp(value);
+  } else if (typeof value === "number" && Math.abs(value) <= maxInstant) {
+    instant = Math.trunc(value);
+  } else if (value !== null && typeof value === "object") {
+    try {
+      instant = Date.prototype.getTime.call(value);
+    } catch {
+      return;
+    }
+  }
+  if (!Number.isFinite(instant) || Math.abs(instant) > maxInstant) return;
+  const { era, year, month, day } = shanghaiParts(instant);
+  return { instant, dateKey: [era, year, month, day].join("/") };
+}
+
+function getOrCreateMap(map, key) {
+  if (!map.has(key)) map.set(key, new Map());
+  return map.get(key);
+}
+
+function preferEqualValue(value, previous) {
+  if (typeof value === "string") return typeof previous === "string" && value < previous;
+  return typeof previous === "string" || (Object.is(previous, -0) && Object.is(value, 0));
+}
+
+function maxReading(entries, field) {
+  let bestNumber = -Infinity;
+  let bestValue = "";
+  for (const { record } of entries) {
+    const value = ownField(record, field);
+    if (typeof value !== "number" && (typeof value !== "string" || isBlank(value))) continue;
+    const number = Number(value);
+    if (!Number.isFinite(number)) continue;
+    if (number > bestNumber || (number === bestNumber && preferEqualValue(value, bestValue))) {
+      bestNumber = number;
+      bestValue = value;
+    }
+  }
+  return bestValue;
+}
+
+function mergeGroup({ plant, device, entries }) {
+  let latest = entries[0];
+  let pressureInstant = -Infinity;
+  let pressure = "";
+  const otherFields = new Set();
+  for (const entry of entries) {
+    if (entry.instant >= latest.instant) latest = entry;
+    const value = ownField(entry.record, "压力");
+    if (!isBlank(value) && entry.instant >= pressureInstant) {
+      pressureInstant = entry.instant;
+      pressure = value;
+    }
+    for (const key of Object.keys(entry.record)) {
+      if (!fields.includes(key)) otherFields.add(key);
+    }
+  }
+
+  const single = entries.length === 1;
+  return {
+    厂区: single ? latest.rawPlant : plant,
+    设备编号: single ? latest.rawDevice : device,
+    时间戳: latest.timestamp,
+    压力: pressure,
+    温度: maxReading(entries, "温度"),
+    运行小时: maxReading(entries, "运行小时"),
+    // 对象展开将 __proto__ 等键写为普通自有属性。
+    ...Object.fromEntries([...otherFields].map((key) => [key, ""])),
+  };
 }
 
 export function mergeReadings(readings) {
   if (!Array.isArray(readings)) throw new TypeError("请输入读数数组");
 
-  const groups = new Map(); // key -> { firstIndex, items }
-  const order = []; // 输出槽位：(index, groupKey | null)
+  const byPlant = new Map();
+  const output = [];
+  const pendingGroups = [];
+  for (const record of readings) {
+    if (record === null || typeof record !== "object" || Array.isArray(record)) {
+      output.push(record);
+      continue;
+    }
 
-  for (let i = 0; i < readings.length; i++) {
-    const item = readings[i];
-    const plant = typeof item?.厂区 === "string" ? item.厂区.trim() : "";
-    const device = typeof item?.设备编号 === "string" ? item.设备编号.trim() : "";
-    let groupKey = null;
-    if (plant !== "" && device !== "") {
-      const day = dayOf(item.时间戳);
-      if (day !== null) groupKey = `${plant}\u0000${device}\u0000${day}`;
+    const rawPlant = ownField(record, "厂区");
+    const rawDevice = ownField(record, "设备编号");
+    const plant = typeof rawPlant === "string" ? rawPlant.trim() : "";
+    const device = typeof rawDevice === "string" ? rawDevice.trim() : "";
+    const timestamp = ownField(record, "时间戳");
+    const time = plant && device && normalizeTimestamp(timestamp);
+    if (!time) {
+      output.push(record);
+      continue;
     }
-    if (groupKey === null) {
-      order.push([i, null]); // 不并组，原样透传
-    } else {
-      if (!groups.has(groupKey)) {
-        groups.set(groupKey, { firstIndex: i, items: [] });
-        order.push([i, groupKey]);
-      }
-      groups.get(groupKey).items.push(item);
+
+    const byDevice = getOrCreateMap(byPlant, plant);
+    const byDate = getOrCreateMap(byDevice, device);
+    let group = byDate.get(time.dateKey);
+    if (!group) {
+      group = { plant, device, entries: [], position: output.length };
+      byDate.set(time.dateKey, group);
+      pendingGroups.push(group);
+      output.push(undefined);
     }
+    group.entries.push({ record, rawPlant, rawDevice, timestamp, instant: time.instant });
   }
 
-  return order.map(([, groupKey]) => {
-    if (groupKey === null) return null;
-    const items = groups.get(groupKey).items;
-
-    // 时间戳：组内最晚，并列取输入末条
-    let latest = items[0];
-    for (const it of items) {
-      const a = new Date(it.时间戳).getTime();
-      const b = new Date(latest.时间戳).getTime();
-      if (a >= b) latest = it;
-    }
-
-    // 压力：有值条目中时间戳最晚者，并列取输入末条
-    let pressure = "";
-    let pressureWinner = null;
-    for (const it of items) {
-      if (isBlank(it.压力) || toNumberOrNull(it.压力) === null) continue;
-      if (
-        pressureWinner === null ||
-        new Date(it.时间戳).getTime() >= new Date(pressureWinner.时间戳).getTime()
-      ) {
-        pressureWinner = it;
-      }
-    }
-    if (pressureWinner !== null) pressure = pressureWinner.压力;
-
-    // 温度 / 运行小时：经 Number() 转为有限数字的最大值；并列唯一确定
-    const pickMax = (field) => {
-      let best = null;
-      for (const it of items) {
-        const n = toNumberOrNull(it[field]);
-        if (n === null) continue;
-        if (best === null || n > best) best = n;
-      }
-      return best === null ? "" : best;
-    };
-
-    return {
-      厂区: typeof latest.厂区 === "string" ? latest.厂区.trim() : "",
-      设备编号: typeof latest.设备编号 === "string" ? latest.设备编号.trim() : "",
-      时间戳: latest.时间戳,
-      压力: pressure,
-      温度: pickMax("温度"),
-      运行小时: pickMax("运行小时"),
-    };
-  }).map((v, i) => v ?? readings[order[i][0]]); // 透传条目保持原对象引用
+  for (const group of pendingGroups) output[group.position] = mergeGroup(group);
+  return output;
 }

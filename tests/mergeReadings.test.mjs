@@ -1,4 +1,5 @@
 import test from "node:test";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { mergeReadings } from "../src/mergeReadings.mjs";
 
@@ -80,29 +81,36 @@ test("AC-3 无时间戳条目按原样透传，不并组", () => {
 test("AC-4 温度取最高值", () => {
   const out = mergeReadings([
     r({ 厂区: "A区", 设备编号: "P-01", 时间戳: "2024-01-01T09:00", 温度: 28 }),
-    r({ 厂区: "A区", 设备编号: "P-01", 时间戳: "2024-01-01T10:00", 温度: 31.5 }),
+    r({ 厂区: "A区", 设备编号: "P-01", 时间戳: "2024-01-01T10:00", 温度: "31.5" }),
     r({ 厂区: "A区", 设备编号: "P-01", 时间戳: "2024-01-01T11:00", 温度: 30 }),
   ]);
-  assert.equal(out[0].温度, 31.5);
+  assert.equal(out[0].温度, "31.5");
 });
 test("AC-5 运行小时取最大值", () => {
   const out = mergeReadings([
     r({ 厂区: "A区", 设备编号: "P-01", 时间戳: "2024-01-01T09:00", 运行小时: 90 }),
-    r({ 厂区: "A区", 设备编号: "P-01", 时间戳: "2024-01-01T10:00", 运行小时: 100 }),
+    r({ 厂区: "A区", 设备编号: "P-01", 时间戳: "2024-01-01T10:00", 运行小时: "100" }),
   ]);
-  assert.equal(out[0].运行小时, 100);
+  assert.equal(out[0].运行小时, "100");
 });
 
-// AC-6 未识别字段不写入输出、不参与比较
-test("AC-6 未识别字段（备注）不出现在结果且不参与比较", () => {
+test("AC-6 PRD 正例保留自有空文本备注和安全属性", () => {
+  const first = r({ 厂区: "A区", 设备编号: "P-01", 时间戳: "2024-01-01T09:00", 压力: 1.2, 温度: 30 });
+  const other = { ...first, 设备编号: "P-02" };
+  const invalid = { ...first, 厂区: "", 备注: "保留" };
   const out = mergeReadings([
-    r({ 厂区: "A区", 设备编号: "P-01", 时间戳: "2024-01-01T09:00", 温度: 30, 备注: "ok" }),
-    r({ 厂区: "A区", 设备编号: "P-01", 时间戳: "2024-01-01T10:00", 温度: 28, 备注: "later" }),
+    first,
+    { ...first, 时间戳: "2024-01-01T10:00", 压力: 1.4, 温度: 28, 运行小时: 100, 备注: "ok", ["__proto__"]: "额外字段" },
+    other,
+    invalid,
   ]);
-  assert.equal(out.length, 1);
-  assert.equal(Object.keys(out[0]).length, 6);
-  assert.equal(out[0].备注, undefined);
-  assert.deepEqual(Object.keys(out[0]).sort(), ["厂区", "设备编号", "压力", "温度", "时间戳", "运行小时"].sort());
+  assert.deepEqual(out[0], {
+    ...first, 时间戳: "2024-01-01T10:00", 压力: 1.4, 运行小时: 100, 备注: "", ["__proto__"]: "",
+  });
+  assert.equal(Object.getPrototypeOf(out[0]), Object.prototype);
+  assert.equal(Object.hasOwn(out[1], "备注"), false);
+  assert.equal(out[2], invalid);
+  assert.equal(out[2].备注, "保留");
 });
 
 // AC-7 混合有值/空值
@@ -124,27 +132,32 @@ test("AC-8 某字段全部无值 → 空文本，不报错", () => {
     r({ 厂区: "A区", 设备编号: "P-01", 时间戳: "2024-01-01T10:00", 压力: "" }),
   ]);
   assert.equal(out[0].压力, "");
+  assert.equal(out[0].温度, "");
+  assert.equal(out[0].运行小时, "");
 });
 
 // AC-10 单条恒等
 test("AC-10 单条输入按值恒等输出（空字段保持空文本）", () => {
-  const single = r({ 厂区: "A区", 设备编号: "P-01", 时间戳: "2024-01-01T09:00" });
+  const single = r({ 厂区: " A区 ", 设备编号: " P-01 ", 时间戳: "2024-01-01T09:00",
+    压力: null, 温度: "31.5", 运行小时: "100" });
   const out = mergeReadings([single]);
-  assert.deepEqual(out, [r({ 厂区: "A区", 设备编号: "P-01", 时间戳: "2024-01-01T09:00" })]);
+  assert.deepEqual(out, [{ ...single, 压力: "" }]);
 });
 
 // AC-11 2 设备 × 2 日期 → 4 条
 test("AC-11 2 设备 × 2 日期恰出 4 条，无分组元数据字段", () => {
   const input = [];
+  const expected = [];
   for (const dev of ["P-01", "P-02"]) {
     for (const day of ["2024-01-01", "2024-01-02"]) {
       input.push(r({ 厂区: "A区", 设备编号: dev, 时间戳: `${day}T09:00` }));
-      input.push(r({ 厂区: "A区", 设备编号: dev, 时间戳: `${day}T10:00` }));
+      const latest = r({ 厂区: "A区", 设备编号: dev, 时间戳: `${day}T10:00`, 压力: expected.length });
+      input.push(latest);
+      expected.push(latest);
     }
   }
   const out = mergeReadings(input);
-  assert.equal(out.length, 4);
-  for (const item of out) assert.equal(Object.keys(item).length, 6);
+  assert.deepEqual(out, expected);
 });
 
 // AC-12 缺厂区条目不并组、原样保留
@@ -183,16 +196,137 @@ test("AC-14 不修改输入且重复调用结果一致", () => {
   const out2 = mergeReadings(input);
   assert.deepEqual(input, snapshot);
   assert.deepEqual(out1, out2);
-  // PRD 原始示例：压力取最后 1.4、温度取最高 30、小时最大 100、备注排除
+  // PRD 原始示例：压力取最后 1.4、温度取最高 30、小时最大 100、备注为空文本
   assert.equal(out1.length, 1);
   assert.equal(out1[0].压力, 1.4);
   assert.equal(out1[0].温度, 30);
   assert.equal(out1[0].运行小时, 100);
-  assert.equal(out1[0].备注, undefined);
+  assert.equal(out1[0].备注, "");
 });
 
 // 非数组输入抛 TypeError
 test("非数组输入抛 TypeError", () => {
   assert.throws(() => mergeReadings("nope"), TypeError);
   assert.throws(() => mergeReadings(null), TypeError);
+});
+
+const reading = (时间戳, fields) => r({ 厂区: "A区", 设备编号: "P-01", 时间戳, ...fields });
+
+test("AC-1/AC-11 厂区或设备编号含 NUL 时各自保留读数", () => {
+  const first = reading("2024-01-01T09:00", { 厂区: "A\u0000B", 设备编号: "C", 压力: 1 });
+  const second = { ...first, 厂区: "A", 设备编号: "B\u0000C", 压力: 2 };
+  assert.deepEqual(mergeReadings([first, second]), [first, second]);
+});
+
+test("AC-2 纯日期与上海当地时刻同组，并按该日开始排序", () => {
+  const later = reading("2024-01-01T10:00", { 压力: 2 });
+  const midnight = reading("2024-01-01", { 压力: 1 });
+  assert.deepEqual(mergeReadings([later, midnight]), [later]);
+});
+
+test("AC-2 1991 上海夏令时与现代 UTC 跨日均按当地日期归组", () => {
+  const historical = reading("1991-07-01T16:30:00Z", { 压力: 2 });
+  assert.deepEqual(mergeReadings([reading("1991-07-01T15:30:00Z"), historical]), [historical]);
+  const modern = reading("2024-01-01T17:00:00Z", { 压力: 3 });
+  const previousDay = reading("2024-01-01T23:59");
+  assert.deepEqual(mergeReadings([previousDay, reading("2024-01-02"), modern]), [previousDay, modern]);
+});
+
+test("AC-2 上海历史墙上时间处理重叠、跳时和秒级偏移", () => {
+  const overlap = reading("1991-09-15T01:30", { 压力: 1 });
+  const between = reading("1991-09-14T17:00Z", { 压力: 2 });
+  const gap = reading("1991-04-14T02:30");
+  assert.deepEqual(mergeReadings([overlap, gap, between]), [between, gap]);
+  assert.equal(mergeReadings([gap])[0], gap);
+
+  const dateWithSkippedMidnight = reading("1940-06-01", { 压力: 1 });
+  const firstMoment = reading("1940-05-31T16:00Z", { 压力: 2 });
+  assert.deepEqual(mergeReadings([dateWithSkippedMidnight, firstMoment]), [firstMoment]);
+
+  const historical = reading("1900-01-01T12:00", { 压力: 1 });
+  const sameInstant = reading("1900-01-01T03:54:17Z", { 压力: 2 });
+  assert.deepEqual(mergeReadings([sameInstant, historical]), [historical]);
+  assert.deepEqual(mergeReadings([historical, sameInstant]), [sameInstant]);
+});
+
+test("AC-3/AC-14 混合时间格式的完整结果独立于宿主 TZ", () => {
+  const input = [
+    reading("2024-01-01T10:00+08:00", { 压力: 1.5 }),
+    reading("2024-01-01T09:00", { 压力: 1.2 }),
+  ];
+  const program = `
+    import { mergeReadings } from ${JSON.stringify(new URL("../src/mergeReadings.mjs", import.meta.url).href)};
+    process.stdout.write(JSON.stringify(mergeReadings(${JSON.stringify(input)})));
+  `;
+  const results = ["UTC", "Asia/Shanghai"].map((TZ) => JSON.parse(execFileSync(
+    process.execPath, ["--input-type=module", "-e", program],
+    { env: { ...process.env, TZ }, encoding: "utf8", timeout: 5000 },
+  )));
+  assert.deepEqual(results, [[input[0]], [input[0]]]);
+});
+
+test("AC-3 同瞬间取末条，非空文本压力胜出，空压力只影响自身字段", () => {
+  const a = reading("2024-01-01T10:00+08:00", { 压力: 1.2 });
+  const b = reading("2024-01-01T02:00Z", { 压力: "高" });
+  const c = reading("2024-01-01T11:00", { 压力: " " });
+  assert.deepEqual(mergeReadings([a, b, c]), [{ ...c, 压力: "高" }]);
+});
+
+test("AC-7 各读数字段独立跳过空值并保留零", () => {
+  const first = reading("2024-01-01T09:00", { 压力: 0, 温度: null, 运行小时: "" });
+  const second = reading("2024-01-01T10:00", { 压力: null, 温度: 0, 运行小时: " " });
+  const third = reading("2024-01-01T11:00", { 压力: "", 温度: "", 运行小时: 0 });
+  const latest = reading("2024-01-01T12:00", { 压力: " ", 温度: " ", 运行小时: null });
+  const missing = { 厂区: latest.厂区, 设备编号: latest.设备编号, 时间戳: "2024-01-01T13:00" };
+  assert.deepEqual(mergeReadings([first, second, third, latest, missing]), [
+    { ...missing, 压力: 0, 温度: 0, 运行小时: 0 },
+  ]);
+});
+
+test("AC-12 缺失时间戳独立透传，毫秒 0 有效", () => {
+  const missing = reading(null);
+  const zero = reading(0, { 压力: 2 });
+  assert.deepEqual(mergeReadings([missing, zero, reading("1970-01-01T00:00:00Z")]), [
+    missing, { ...zero, 时间戳: "1970-01-01T00:00:00Z" },
+  ]);
+  assert.equal(mergeReadings([missing, zero])[0], missing);
+});
+
+test("AC-12 两个 Date 端点可与其他记录同批计算", () => {
+  const earliest = reading(-8640000000000000, { 压力: 1 });
+  const latest = reading(new Date(8640000000000000), { 压力: 2 });
+  const other = reading("2024-01-01");
+  const expected = [earliest, other, latest];
+  let output;
+  assert.doesNotThrow(() => { output = mergeReadings(expected); });
+  assert.deepEqual(output, expected);
+  for (let index = 0; index < expected.length; index++) {
+    assert.notEqual(output[index], expected[index]);
+  }
+});
+
+test("AC-12 无效年月日、时钟、非记录及缺失设备键按原位置透传", () => {
+  const invalid = [
+    reading("2024-02-30T01:00+08:00"), reading("2024-01-01T12:60Z"),
+    reading("2024-01-01T10:00+25:00"), reading(" "), reading(true),
+    reading("2024-01-01", { 设备编号: undefined }),
+    reading("2024-01-01", { 厂区: " " }), null, 42, [],
+  ];
+  const first = reading("2024-01-01T01:00");
+  const latest = reading("2024-01-01T10:00");
+  const out = mergeReadings([first, ...invalid, latest]);
+  assert.deepEqual(out, [latest, ...invalid]);
+  invalid.forEach((value, index) => assert.equal(out[index + 1], value));
+});
+
+test("AC-13 等值数字与字符串、不同字符串及正负零的原值选择确定", () => {
+  for (const [a, b, winner] of [[31, "31", 31], ["31.0", "31", "31"], [-0, 0, 0]]) {
+    const first = reading("2024-01-01T09:00", { 温度: a, 运行小时: b });
+    const second = reading("2024-01-01T10:00", { 温度: b, 运行小时: a });
+    for (const input of [[first, second], [second, first]]) {
+      const [out] = mergeReadings(input);
+      assert.equal(out.温度, winner);
+      assert.equal(out.运行小时, winner);
+    }
+  }
 });
