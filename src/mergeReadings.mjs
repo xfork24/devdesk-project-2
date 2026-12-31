@@ -69,8 +69,11 @@ function parseIsoTimestamp(value) {
   const hour = Number(parts.hour ?? 0);
   const minutes = Number(parts.minute ?? 0);
   const seconds = Number(parts.second ?? 0);
-  const milliseconds = Number((parts.fraction ?? "").slice(0, 3).padEnd(3, "0"));
-  if (month < 1 || month > 12 || date < 1 || hour > 23 || minutes > 59 || seconds > 59) return;
+  const fraction = parts.fraction ?? "";
+  const milliseconds = Number(fraction.slice(0, 3).padEnd(3, "0"));
+  if (month < 1 || month > 12 || date < 1 || hour > 24 || minutes > 59 || seconds > 59) return;
+  // 合法 24:00 在下方累加为次日零点，小数部分必须逐位为零。
+  if (hour === 24 && (minutes !== 0 || seconds !== 0 || /[1-9]/.test(fraction))) return;
 
   // 公历每 400 年重复。先在常规年份校验日期，再加回周期，以免墙上时间在 Date 端点溢出。
   const cycles = Math.floor((year - 2000) / 400);
@@ -94,8 +97,8 @@ function normalizeTimestamp(value) {
   let instant;
   if (typeof value === "string") {
     instant = parseIsoTimestamp(value);
-  } else if (typeof value === "number" && Math.abs(value) <= maxInstant) {
-    instant = Math.trunc(value);
+  } else if (typeof value === "number") {
+    instant = value;
   } else if (value !== null && typeof value === "object") {
     try {
       instant = Date.prototype.getTime.call(value);
@@ -104,7 +107,8 @@ function normalizeTimestamp(value) {
     }
   }
   if (!Number.isFinite(instant) || Math.abs(instant) > maxInstant) return;
-  const { era, year, month, day } = shanghaiParts(instant);
+  // 日期取瞬间所在的整数毫秒，避免负小数被截断到下一日。
+  const { era, year, month, day } = shanghaiParts(Math.floor(instant));
   return { instant, dateKey: [era, year, month, day].join("/") };
 }
 

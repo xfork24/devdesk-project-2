@@ -224,6 +224,33 @@ test("AC-2 纯日期与上海当地时刻同组，并按该日开始排序", () 
   assert.deepEqual(mergeReadings([later, midnight]), [later]);
 });
 
+for (const [endOfDay, nextMidnight] of [
+  ["2024-01-01T24:00+08:00", "2024-01-02T00:00+08:00"],
+  ["2024-01-01T24:00Z", "2024-01-02T08:00+08:00"],
+  ["2024-01-01T24:00", "2024-01-02T00:00+08:00"],
+  ["2024-12-31T24:00:00.0000", "2025-01-01T00:00+08:00"],
+]) {
+  test(`AC-2/AC-12 合法日末 ${endOfDay} 与次日等价时刻同组`, () => {
+    const end = reading(endOfDay, { 压力: 1 });
+    const next = reading(nextMidnight, { 压力: 2 });
+    assert.deepEqual(mergeReadings([end, next]), [next]);
+    assert.deepEqual(mergeReadings([next, end]), [end]);
+  });
+}
+
+test("AC-12 日末表示仅接受合法日期与全零的分、秒和小数", () => {
+  const invalid = [
+    reading("2024-01-01T24:01+08:00"),
+    reading("2024-01-01T24:00:01Z"),
+    reading("2024-01-01T24:00:00.0001"),
+    reading("2024-02-30T24:00Z"),
+  ];
+  const valid = reading("2024-01-02T00:00+08:00");
+  const out = mergeReadings([...invalid, valid]);
+  assert.deepEqual(out, [...invalid, valid]);
+  invalid.forEach((record, index) => assert.equal(out[index], record));
+});
+
 test("AC-2 1991 上海夏令时与现代 UTC 跨日均按当地日期归组", () => {
   const historical = reading("1991-07-01T16:30:00Z", { 压力: 2 });
   assert.deepEqual(mergeReadings([reading("1991-07-01T15:30:00Z"), historical]), [historical]);
@@ -270,6 +297,18 @@ test("AC-3 同瞬间取末条，非空文本压力胜出，空压力只影响自
   const b = reading("2024-01-01T02:00Z", { 压力: "高" });
   const c = reading("2024-01-01T11:00", { 压力: " " });
   assert.deepEqual(mergeReadings([a, b, c]), [{ ...c, 压力: "高" }]);
+});
+
+test("AC-3 小数毫秒按原精度取最晚压力和时间戳", () => {
+  const later = reading(0.75, { 压力: 1.5 });
+  const earlier = reading(0.25, { 压力: 1.2 });
+  assert.deepEqual(mergeReadings([later, earlier]), [later]);
+});
+
+test("AC-11 上海午夜前的负小数毫秒归前一日", () => {
+  const beforeMidnight = reading(-28800000.5, { 压力: 1 });
+  const midnight = reading(-28800000, { 压力: 2 });
+  assert.deepEqual(mergeReadings([beforeMidnight, midnight]), [beforeMidnight, midnight]);
 });
 
 test("AC-7 各读数字段独立跳过空值并保留零", () => {
